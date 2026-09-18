@@ -74,9 +74,12 @@ pick_agent() {
   [ "$AGENT" != "auto" ] && { echo "$AGENT"; return; }
   local c; c=$(pane_cmd | tr '[:upper:]' '[:lower:]')
   case "$c" in
-    *codex*|node) echo codex ;;   # npm 全局 codex 在 tmux 里常显示为 node
-    *)            echo claude ;;
+    *codex*|node) echo codex; return ;;   # npm 全局 codex 在 tmux 里常显示为 node
   esac
+  # 任务入口通过 Python worker 启动 Codex，此时 pane_current_command 是 Python。
+  local cap; cap=$(tmux capture-pane -p -t "$PANE" 2>/dev/null)
+  [[ "$cap" == *'Ask Codex to do anything'* ]] && { echo codex; return; }
+  echo claude
 }
 
 # claude：在跑=活动 spinner「…（数字」或「esc to interrupt」；
@@ -95,11 +98,18 @@ claude_glyph() {
   echo "🟡"
 }
 
-# codex：在跑=「Working (数字」/等待后台终端/「esc to interrupt」；卡住=审批/信任/登录/选择提示。
+# codex：在跑=标题 spinner /「Working (数字」/等待后台终端/「esc to interrupt」；
+#        卡住=审批/信任/登录/选择提示。
 codex_glyph() {
   local t="$1"
+  local pane_title="${2:-}"
   local tail_text
   tail_text=$(printf '%s\n' "$t" | tail -n 12)
+  # 新版 Codex 执行中仍保留输入框，运行 spinner 只出现在 tmux pane_title。
+  # 限定标题开头的 Braille spinner，避免把正文里的项目符号当成运行态。
+  case "$pane_title" in
+    '⠋ '*|'⠙ '*|'⠹ '*|'⠸ '*|'⠼ '*|'⠴ '*|'⠦ '*|'⠧ '*|'⠇ '*|'⠏ '*) echo "🟢"; return ;;
+  esac
   printf '%s' "$t" | grep -qiE 'Working[[:space:]]*\([0-9]|esc to interrupt|Ctrl-C to stop' && { echo "🟢"; return; }
   # 等待长时间运行的后台终端时，Codex 仍在执行任务。只匹配底部状态行的项目符号，
   # 避免用户或助手在对话正文中提到同一句文案时把空闲态误判为运行态。
@@ -124,9 +134,25 @@ is_cc_pane() {
   c=$(pane_cmd | tr '[:upper:]' '[:lower:]')
   case "$c" in *claude*|*codex*|node) return 0 ;; esac
   cap=$(tmux capture-pane -p -t "$PANE" 2>/dev/null)
+  [[ "$cap" == *'Ask Codex to do anything'* ]] && return 0
   printf '%s' "$cap" | grep -qE 'Claude Code|bypass permissions|OpenAI Codex|esc to interrupt' && return 0
   return 1
 }
+# task 入口可能先创建占位 pane，hook 会早于 Codex TUI 启动。
+if ! is_cc_pane; then
+  name=$(tmux display-message -t "$PANE" -p '#{window_name}' 2>/dev/null || true)
+  name=$(printf '%s' "$name" | sed -E 's/^[🟢🟡🔴][[:space:]]+//')
+  case "$name" in
+    task-*|epic-*)
+      tries=0
+      while [ "$tries" -lt 30 ] && ! is_cc_pane; do
+        tmux display-message -t "$PANE" -p '#{pane_id}' >/dev/null 2>&1 || exit 0
+        sleep 1
+        tries=$((tries + 1))
+      done
+      ;;
+  esac
+fi
 is_cc_pane || exit 0
 
 # 主循环：pane 存活期间刷；pane 消失（窗口关）→ while 条件失败 → 退出 → trap 清 pidfile
@@ -140,7 +166,12 @@ while tmux display-message -t "$PANE" -p '#{pane_id}' >/dev/null 2>&1; do
   if [ -n "$base" ]; then
     ag=$(pick_agent)
     cap=$(tmux capture-pane -p -t "$PANE" 2>/dev/null || true)
-    if [ "$ag" = codex ]; then g=$(codex_glyph "$cap"); else g=$(claude_glyph "$cap"); fi
+    if [ "$ag" = codex ]; then
+      pane_title=$(tmux display-message -t "$PANE" -p '#{pane_title}' 2>/dev/null || true)
+      g=$(codex_glyph "$cap" "$pane_title")
+    else
+      g=$(claude_glyph "$cap")
+    fi
     newname="$g $base"
     [ "$newname" != "$name" ] && tmux rename-window -t "$win" "$newname" 2>/dev/null
   fi

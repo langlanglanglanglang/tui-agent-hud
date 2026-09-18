@@ -114,7 +114,7 @@ $XDG_CACHE_HOME/tui-agent-hud/title/<base>.txt      # 内容 = 该任务的真�
 
 ## 已知限制
 
-- **状态判定基于 TUI 文案**：红绿灯靠匹配 CC/Codex 界面的运行标志（`esc to interrupt`）与确认菜单结构。上游若大改界面文案，判定可能需跟着更新——改 `bin/agent-watch` 的 `*_glyph` 函数即可，与其它部分解耦。
+- **状态判定基于 TUI 文案和窗格标题**：红绿灯靠匹配 CC/Codex 的运行标志（含 Codex 标题中的 spinner）与确认菜单结构。上游若大改界面文案，判定可能需跟着更新——改 `bin/agent-watch` 的 `*_glyph` 函数即可，与其它部分解耦。
 - **未命名窗重名**：没手动命名的 cc 窗，窗名默认取命令名（多个都显示 `🟡 claude`）。给窗起名即可区分（base 由你/调度层定，agent-watch 只加字形）。
 - **自启覆盖面**：wrapper 覆盖命令行启动 + tmux hook 覆盖新窗/切窗；已开的旧 shell 需 `source` 一次，极特殊启动方式可手动 `agent-watch &`。
 - **每窗一进程**：去中心化的取舍——N 个 cc 窗 = N 个 bash（实测每个 ~2MB、%CPU≈0、零 token）。要单进程可改集中式，但会牺牲「窗关自退 / 零抢名」的简洁。

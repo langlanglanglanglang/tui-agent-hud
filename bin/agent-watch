@@ -81,9 +81,11 @@ pane_cmd() { tmux display-message -t "$PANE" -p '#{pane_current_command}' 2>/dev
 is_gemini_capture() {
   local cap="$1"
   printf '%s' "$cap" | grep -qE \
-    'Antigravity CLI|Gemini CLI|Type your message or @path/to/file|Auto mode: edits & safe commands auto-approved|\(shift\+tab to cycle\)|Using: [0-9]+ GEMINI\.md|shift\+tab to accept edits' \
+    'Antigravity CLI|Gemini CLI|Type your message or @path/to/file|Auto mode: edits & safe commands auto-approved|\(shift\+tab to cycle\)|Using: [0-9]+ GEMINI\.md|shift\+tab to accept edits|Hold Shift \(or Alt\) to select text' \
     && return 0
   printf '%s' "$cap" | grep -qE '(esc to cancel|\? for shortcuts).*(Gemini|auto ·|plan ·|ask ·)' \
+    && return 0
+  printf '%s' "$cap" | grep -qE '(auto|plan|ask|default|accept-edits)[[:space:]]*·[[:space:]]*Gemini' \
     && return 0
   return 1
 }
@@ -158,20 +160,136 @@ codex_glyph() {
 }
 
 # gemini（含 Antigravity CLI `agy` 与 Google `gemini` CLI）：
-#   空闲=`? for shortcuts`（无认证阻断）；
-#   在跑=活动运行区（底部 `esc to cancel` + Braille spinner）/ 标题 spinner / 重试；
-#   卡住=审批/权限/信任/登录/选择题浮层（优先于纯 `esc to cancel` 判定）。
+#   优先按底部聊天输入框结构区分“空闲/输入中”与“运行中”，避免输入文字后
+#   `? for shortcuts` 消失、出现 `Hold Shift (or Alt) to select text` 或 `/`/`@`/`!` 辅助栏，
+#   或上方历史正文含审批关键词时把输入中误判成 🔴/🟢；
+#   无聊天输入框时再判定审批/权限/信任/登录/选择题浮层（🔴优先于纯 `esc to cancel`）。
 gemini_glyph() {
   local t="$1"
   local pane_title="${2:-}"
-  local tail_text bottom_lines last_line active_tail
-  tail_text=$(printf '%s\n' "$t" | awk 'NF' | tail -n 12)
+  local non_empty tail_text bottom_lines last_line
+  non_empty=$(printf '%s\n' "$t" | awk 'NF')
+  tail_text=$(printf '%s\n' "$non_empty" | tail -n 12)
   bottom_lines=$(printf '%s\n' "$tail_text" | tail -n 4)
-  active_tail=$(printf '%s\n' "$tail_text" | tail -n 8)
   last_line=$(printf '%s\n' "$tail_text" | tail -n 1)
 
-  # 🟡 明确处于普通聊天空闲底栏（`? for shortcuts`），避免助手正文里引用审批/运行文案引起误判。
-  if printf '%s\n' "$last_line" | grep -qE '^[[:space:]]*\? for shortcuts'; then
+  local spinner_re='^[[:space:]]*(⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷)[[:space:]]+'
+
+  # 1) 优先识别底部聊天输入区：
+  #    - Antigravity CLI: `────` / `> ...`（或 `! ...`）/ `────` + footer
+  #    - Google Gemini CLI: `╭────╮` / `│ > ... │` / `╰────╯` + footer
+  local composer_bounds r1 r2 total composer_kind
+  composer_bounds=$(printf '%s\n' "$non_empty" | awk '
+    { lines[NR] = $0 }
+    END {
+      r1 = 0; r2 = 0
+      # agy 输入框：列 0 起的水平线（排除正文中缩进的 Markdown 分隔线 `  ──────`）
+      for (i = NR; i >= 1 && i >= NR - 40; i--) {
+        if (lines[i] ~ /^(──────────)(─)*[[:space:]]*$/) {
+          if (r2 == 0) { r2 = i }
+          else { r1 = i; break }
+        }
+      }
+      if (r1 > 0 && r2 > r1 + 1 && NR - r2 <= 12) {
+        print "agy", r1, r2, NR
+        exit 0
+      }
+      # Google gemini CLI 圆角输入框
+      r1 = 0; r2 = 0
+      for (i = NR; i >= 1 && i >= NR - 40; i--) {
+        if (r2 == 0 && lines[i] ~ /^[[:space:]]*╰(──────────)(─)*╯[[:space:]]*$/) {
+          r2 = i
+        } else if (r2 > 0 && lines[i] ~ /^[[:space:]]*╭(──────────)(─)*╮[[:space:]]*$/) {
+          r1 = i
+          break
+        }
+      }
+      if (r1 > 0 && r2 > r1 + 1 && NR - r2 <= 6) {
+        print "gemini", r1, r2, NR
+        exit 0
+      }
+    }
+  ')
+
+  if [ -n "$composer_bounds" ]; then
+    read -r composer_kind r1 r2 total <<< "$composer_bounds"
+    local composer_body composer_first composer_footer above_composer
+    composer_body=$(printf '%s\n' "$non_empty" | sed -n "$((r1 + 1)),$((r2 - 1))p")
+    composer_first=$(printf '%s\n' "$composer_body" | head -n 1)
+    if [ "$r2" -lt "$total" ]; then
+      composer_footer=$(printf '%s\n' "$non_empty" | sed -n "$((r2 + 1)),${total}p")
+    else
+      composer_footer=""
+    fi
+    if [ "$r1" -gt 1 ]; then
+      above_composer=$(printf '%s\n' "$non_empty" | sed -n "1,$((r1 - 1))p" | tail -n 16)
+    else
+      above_composer=""
+    fi
+
+    # 确认框内确为聊天输入框（首行提示符 `>`/`!` 或 `│ >`），而非框内审批选项菜单。
+    if printf '%s\n' "$composer_first" | grep -qE '^[[:space:]]*(│[[:space:]]*)?[>!]' \
+      && ! printf '%s\n' "$composer_body" | grep -qiE 'Approval Required|Yes, grant permission|Waiting for user confirmation|Do you trust the contents of this project\?' \
+      && ! printf '%s\n' "$composer_first" | grep -qiE '^[[:space:]]*(│[[:space:]]*)?[>❯›●○][[:space:]]*1\.[[:space:]]*(Yes|Allow|Approve|Trust)([[:space:],.:!?]|$)'; then
+
+      if printf '%s\n' "$composer_footer" | grep -qiE '\[Auth Needed\]'; then
+        echo "🔴"
+        return
+      fi
+
+      case "$pane_title" in
+        '⠋ '*|'⠙ '*|'⠹ '*|'⠸ '*|'⠼ '*|'⠴ '*|'⠦ '*|'⠧ '*|'⠇ '*|'⠏ '*|'⣾ '*|'⣽ '*|'⣻ '*|'⢿ '*|'⡿ '*|'⣟ '*|'⣯ '*|'⣷ '*)
+          echo "🟢"
+          return
+          ;;
+      esac
+
+      # `/` / `@` 补全弹层与 `!` bash 输入模式自带 `esc to cancel`，本身只是输入态；
+      # 仅当输入框上方仍有活动 spinner 时才说明后台回合正在运行。
+      if printf '%s\n' "$composer_footer" | grep -qiE 'activated bash mode|enter Select[[:space:]]*·[[:space:]]*tab Complete'; then
+        if printf '%s\n' "$above_composer" | grep -qE "$spinner_re"; then
+          echo "🟢"
+          return
+        fi
+        echo "🟡"
+        return
+      fi
+
+      # 明确显示空闲底栏（`? for shortcuts`），直接判黄灯，避免正文含 spinner/审批字样误判。
+      if printf '%s\n' "$composer_footer" | grep -qE '^[[:space:]]*\? for shortcuts'; then
+        echo "🟡"
+        return
+      fi
+
+      # 运行中：底栏显示 `esc to cancel` / `esc to interrupt` / `Ctrl-C to stop`。
+      if printf '%s\n' "$composer_footer" | grep -qiE 'esc to cancel|esc to interrupt|Ctrl-C to stop'; then
+        if ! printf '%s\n' "$above_composer" | grep -qE "$spinner_re" \
+          && printf '%s\n' "$above_composer" | tail -n 8 | grep -qiE 'Waiting for user confirmation|Approval Required|Yes, grant permission|Do you trust the contents of this project\?'; then
+          echo "🔴"
+          return
+        fi
+        echo "🟢"
+        return
+      fi
+
+      # Google Gemini CLI 运行时状态行在输入框正上方（如 `⠙ Responding... (esc to cancel, 4s)`）。
+      if [ "$composer_kind" = "gemini" ]; then
+        if printf '%s\n' "$above_composer" | tail -n 4 | grep -qE "$spinner_re" \
+          || printf '%s\n' "$above_composer" | tail -n 4 | grep -qiE 'esc to cancel|Retrying in [0-9]'; then
+          echo "🟢"
+          return
+        fi
+      fi
+
+      # 其余带聊天输入框且无运行中标记的场景（含正在打字、选中文本提示 `Hold Shift (or Alt) to select text`、
+      # 隐藏 statusline 等）均属于空闲/输入中 → 🟡。
+      echo "🟡"
+      return
+    fi
+  fi
+
+  # 2) 无边框回退：明确处于普通聊天空闲底栏 / 文本选择提示 / 快捷键帮助面板。
+  if printf '%s\n' "$last_line" | grep -qE '^[[:space:]]*\? for shortcuts|^[[:space:]]*Hold Shift \(or Alt\) to select text|^[[:space:]]*Keyboard:.*esc Close'; then
     if printf '%s\n' "$bottom_lines" | grep -qiE '\[Auth Needed\]'; then
       echo "🔴"
       return
@@ -180,17 +298,9 @@ gemini_glyph() {
     return
   fi
 
-  # 🟢 Antigravity CLI 明确处于执行区（底栏 `esc to cancel` + 近 6 行含活动 Braille spinner 且无确认文案）。
-  if printf '%s\n' "$last_line" | grep -qiE 'esc to cancel' \
-    && printf '%s\n' "$active_tail" | grep -qE '^[[:space:]]*(⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷)[[:space:]]+' \
-    && ! printf '%s\n' "$active_tail" | grep -qiE 'Waiting for user confirmation|Approval Required|Yes, grant permission|Enter to (confirm|select|submit)'; then
-    echo "🟢"
-    return
-  fi
-
-  # 🔴 需你处理：审批/权限/信任/认证/选项确认。优先于兜底 `esc to cancel`，避免确认弹窗被判成在跑。
+  # 3) 🔴 需你处理：审批/权限/信任/认证/选项确认弹窗（优先于兜底 `esc to cancel`）。
   if printf '%s\n' "$tail_text" | grep -qiE \
-    'Approval Required|Yes, grant permission|Yes, run command|Do you trust the contents of this project\?|requires permission to read, edit, and execute files here|\[Auth Needed\]|Waiting for user confirmation|Yes, allow once|Yes, allow always|Allow for this session|Enter to (confirm|continue|select|submit)|Press Enter to|to confirm ·| to select|Space to toggle|esc to (dismiss|reject|decline)'; then
+    'Approval Required|Yes, grant permission|Yes, run command|Do you trust the contents of this project\?|requires permission to read, edit, and execute files here|\[Auth Needed\]|Waiting for user confirmation|Yes, allow once|Yes, allow always|Allow for this session|Enter to (confirm|continue|select|submit)|enter Confirm|Press Enter to|to confirm ·|Space to toggle|esc to (dismiss|reject|decline)'; then
     echo "🔴"
     return
   fi
@@ -206,7 +316,7 @@ gemini_glyph() {
     fi
   fi
 
-  # 🟢 在跑：标题 spinner / 底部状态栏 esc to cancel / 活动 Braille spinner 行 / 重试提示。
+  # 4) 🟢 在跑：标题 spinner / 底部状态栏 esc to cancel / 活动 Braille spinner 行 / 重试提示。
   case "$pane_title" in
     '⠋ '*|'⠙ '*|'⠹ '*|'⠸ '*|'⠼ '*|'⠴ '*|'⠦ '*|'⠧ '*|'⠇ '*|'⠏ '*|'⣾ '*|'⣽ '*|'⣻ '*|'⢿ '*|'⡿ '*|'⣟ '*|'⣯ '*|'⣷ '*)
       echo "🟢"
@@ -214,10 +324,12 @@ gemini_glyph() {
       ;;
   esac
   if printf '%s\n' "$bottom_lines" | grep -qiE 'esc to cancel|esc to interrupt|Ctrl-C to stop'; then
-    echo "🟢"
-    return
+    if ! printf '%s\n' "$bottom_lines" | grep -qiE 'activated bash mode|enter Select[[:space:]]*·[[:space:]]*tab Complete'; then
+      echo "🟢"
+      return
+    fi
   fi
-  if printf '%s\n' "$tail_text" | grep -qE '^[[:space:]]*(⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷)[[:space:]]+'; then
+  if printf '%s\n' "$tail_text" | grep -qE "$spinner_re"; then
     echo "🟢"
     return
   fi

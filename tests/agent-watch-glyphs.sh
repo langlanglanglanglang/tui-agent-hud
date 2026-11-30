@@ -52,17 +52,36 @@ assert_gemini "🟢" $'● Running (ls -la)\n⣾  Running command... 1s\n──�
 assert_gemini "🟢" $'● Running (workflowctl.py)\n⡿  Reading file...\n────────────\n>\n────────────\nesc to cancel                    auto · Gemini 4 Neon · high'
 # agy 运行中即使较早正文提过审批字样，也不误判为 🔴
 assert_gemini "🟢" $'Earlier log: Approval Required\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\n⣾  Thinking...\n────────────\n>\n────────────\nesc to cancel                    auto · Gemini 4 Neon · high'
+# agy 运行中带长步骤清单（spinner 距底部超过 10 行）或用户正在预输入下一条消息
+assert_gemini "🟢" $'⣷  1/6 steps · Reading file... 1s\n  ⎿  ✓ step 1\n     ● step 2\n     ○ step 3\n     ○ step 4\n     ○ step 5\n     ○ step 6\n────────────\n> 跑完再看下测试\n────────────\nesc to cancel                    auto · Gemini 4 Neon · high'
 # agy 空闲态（即使助手回复正文包含 Approval Required / esc to cancel / 1. Yes, grant permission 也不误判）
 assert_gemini "🟡" $'  已增加对 Approval Required、Yes, grant permission 和 esc to cancel 的识别。\n  1. Yes, grant permission\n────────────\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n────────────\n? for shortcuts                  auto · Gemini 4 Neon · high\n\n\n\n'
+# agy 输入中：`? for shortcuts` 消失，上方历史正文含审批关键词或 Markdown 分隔线也不得误判为 🔴
+assert_gemini "🟡" $'  ──────\n  已增加对 Approval Required、Yes, grant permission 的识别。\n  1. Yes, grant permission\n  Do you want to continue?\n────────────\n> 正在输入新消息\n────────────\n                                 auto · Gemini 4 Neon · high'
+# agy 输入中且无 footer（如关闭 statusline 或尚未渲染底栏），及用户输入以 `Yes,` 开头
+assert_gemini "🟡" $'  Approval Required\n  1. Yes, grant permission\n────────────\n> Yes, 继续排查这个问题\n────────────'
+# agy 鼠标点击/框选触发 `Hold Shift (or Alt) to select text` 不得被 `to select` 误判为 🔴
+assert_gemini "🟡" $'────────────\n> 正在输入消息\n────────────\nHold Shift (or Alt) to select text               auto · Gemini 4 Neon · high'
+assert_gemini "🟡" $'some output\nHold Shift (or Alt) to select text'
+# agy 输入 `/` 补全、`@` 引用、`!` bash 模式或 `?` 快捷键帮助，无运行任务时均应为 🟡
+assert_gemini "🟡" $'────────────\n> /status\n────────────\n> /statusline  Toggle the statusline\n  ↑/↓ Navigate · enter Select · tab Complete\nesc to cancel'
+assert_gemini "🟢" $'⣾  Running command... 2s\n────────────\n> /status\n────────────\n> /statusline  Toggle the statusline\n  ↑/↓ Navigate · enter Select · tab Complete\nesc to cancel'
+assert_gemini "🟡" $'────────────\n> @\n────────────\n> conversation:   Conversation\n  ↑/↓ Navigate · enter Select · tab Complete'
+assert_gemini "🟡" $'────────────\n! ls -la\n────────────\n activated bash mode · esc to cancel'
+assert_gemini "🟡" $'  enter                           Send message or confirm\n  [1-22 of 27 items]\nKeyboard: ↑/↓ Navigate  ←/→ Switch View  esc Close'
 # agy 审批 / 权限 / 信任 / 选择题 / 认证弹窗（即使底栏含 esc to cancel，🔴 优先）
 assert_gemini "🔴" $'Approval Required\nRun this command?\n> 1. Yes, grant permission\n  2. Reject\nesc to cancel'
+assert_gemini "🔴" $'Accessing workspace:\n/tmp/demo\nDo you trust the contents of this project?\nAntigravity CLI requires permission to read, edit, and execute files here.\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm'
 assert_gemini "🔴" $'Do you trust the contents of this project?\n1. Yes, grant permission\n2. No\nEnter to confirm'
 assert_gemini "🔴" $'Select target environment:\n1. Staging\n2. Production\nSpace to toggle · Enter to submit · esc to cancel'
 assert_gemini "🔴" $'Status [Auth Needed]\n? for shortcuts                  auto · Gemini 4 Neon · high'
-# Google gemini CLI 运行 / 审批 / 空闲
+assert_gemini "🔴" $'────────────\n>\n────────────\n[Auth Needed]\n? for shortcuts                  auto · Gemini 4 Neon · high'
+# Google gemini CLI 运行 / 审批 / 空闲 / 输入中
 assert_gemini "🟢" $'⠙ Responding... (esc to cancel, 4s)'
+assert_gemini "🟢" $'⠙ Responding... (esc to cancel, 4s)\n╭────────────────────╮\n│ >                  │\n╰────────────────────╯\n~/project  gemini-2.5-pro'
 assert_gemini "🔴" $'Apply this change?\n● 1. Yes, allow once\n  2. Yes, allow always\nesc to cancel'
 assert_gemini "🟡" $'Done.\n> Type your message or @path/to/file'
+assert_gemini "🟡" $'Previously discussed: Apply this change?\n╭────────────────────╮\n│ > fix the bug      │\n╰────────────────────╯\n~/project  gemini-2.5-pro'
 
 # --- pane_exists (tmux 3.7c 死 pane 返回空字符串且 exit 0 回归) ---
 PANE=%740
@@ -117,6 +136,11 @@ is_cc_pane
 HUD_TEST_COMMAND=Python
 HUD_TEST_CAPTURE=$'some reply\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n? for shortcuts   auto · Gemini 4 Neon · high'
 assert_eq "pick python agy scrolled" "gemini" "$(pick_agent)"
+is_cc_pane
+
+HUD_TEST_COMMAND=Python
+HUD_TEST_CAPTURE=$'some reply\n────────────\n> 正在输入中\n────────────\n                                 auto · Gemini 4 Neon · high'
+assert_eq "pick python agy typing" "gemini" "$(pick_agent)"
 is_cc_pane
 
 HUD_TEST_COMMAND=node

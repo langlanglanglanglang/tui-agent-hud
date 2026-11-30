@@ -6,13 +6,27 @@
 # 标题三级回退：
 #   1) 标题缓存 $XDG_CACHE_HOME/tui-agent-hud/title/<base>.txt
 #      —— 约定目录：任何集成方都可往里写真实标题（如 cyj-todo 写飞书任务标题）
-#   2) claude/codex 的 pane_title（去掉前导 spinner 字形）
+#   2) claude/codex/gemini(agy) 的 pane_title（仅去掉前导 spinner/状态字形）
 #
 # 用于 tmux status-right：
 #   set -g status-right ' #(~/WorkSpace/tui-agent-hud/bin/agent-hud-title) '
 #   set -g status-interval 5
 STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/tui-agent-hud"
 TITLE_DIR="$STATE_DIR/title"
+
+strip_leading_spinner() {
+  local pt="$1"
+  local first="${pt%% *}"
+  if [ "$first" != "$pt" ]; then
+    case "$first" in
+      ⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷|⠁|⠂|⠄|⡀|⢀|⠠|⠐|⠈|✳|✽|✶|✢|·|•|●|○|🟢|🟡|🔴)
+        printf '%s' "${pt#"$first" }" | sed -E 's/^[[:space:]]+//'
+        return
+        ;;
+    esac
+  fi
+  printf '%s' "$pt"
+}
 
 # $1 仅供调试（模拟 window_name）；正常由 tmux 对当前 active window 求值
 name="${1:-$(tmux display-message -p '#{window_name}' 2>/dev/null)}"
@@ -28,10 +42,10 @@ fi
 title=""
 # 1) 标题缓存（约定目录）
 [ -f "$TITLE_DIR/$base.txt" ] && title=$(cat "$TITLE_DIR/$base.txt")
-# 2) 回退 pane_title 去前导 spinner
+# 2) 回退 pane_title 仅去前导 spinner/状态字形，保留普通标题首词
 if [ -z "$title" ]; then
   pt=$(tmux display-message -p '#{pane_title}' 2>/dev/null)
-  title=$(printf '%s' "$pt" | sed -E 's/^[^ ]+ //')
+  title=$(strip_leading_spinner "$pt")
 fi
 
 printf '%s' "$title"

@@ -3,43 +3,150 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
-# 只加载待测函数，避免启动真正的 tmux watcher。
-eval "$(sed -n '/^codex_glyph()/,/^}/p' "$ROOT/bin/agent-watch")"
+# 语法检查
+bash -n "$ROOT/bin/agent-watch" "$ROOT/bin/agent-hud-title" "$ROOT/bin/stop-agent-watchers" "$ROOT/install.sh" "$ROOT/uninstall.sh"
 
-assert_glyph() {
-  local expected="$1"
-  local input="$2"
-  local actual
-  actual=$(codex_glyph "$input")
+# 只加载待测函数，避免启动真正的 tmux watcher。
+eval "$(sed -n '/^pane_exists()/,/^}/p; /^is_gemini_capture()/,/^}/p; /^pick_agent()/,/^}/p; /^codex_glyph()/,/^}/p; /^gemini_glyph()/,/^}/p; /^is_cc_pane()/,/^}/p' "$ROOT/bin/agent-watch")"
+eval "$(sed -n '/^strip_leading_spinner()/,/^}/p' "$ROOT/bin/agent-hud-title")"
+
+assert_eq() {
+  local label="$1"
+  local expected="$2"
+  local actual="$3"
   if [ "$actual" != "$expected" ]; then
-    printf 'expected %s, got %s for: %s\n' "$expected" "$actual" "$input" >&2
+    printf 'FAIL [%s]: expected [%s], got [%s]\n' "$label" "$expected" "$actual" >&2
     return 1
   fi
 }
 
-assert_glyph "🟢" "• Waiting for background terminal"
-assert_glyph "🟢" "  • WAITING FOR BACKGROUND TERMINALS (2m 10s)"
-assert_glyph "🟡" "› User mentioned: Waiting for background terminal"
-assert_glyph "🟢" "• Working (12s • esc to interrupt)"
-assert_glyph "🔴" "Would you like to continue?"
+assert_codex() {
+  local expected="$1"
+  local input="$2"
+  local title="${3:-}"
+  assert_eq "codex_glyph" "$expected" "$(codex_glyph "$input" "$title")"
+}
+
+assert_gemini() {
+  local expected="$1"
+  local input="$2"
+  local title="${3:-}"
+  assert_eq "gemini_glyph" "$expected" "$(gemini_glyph "$input" "$title")"
+}
+
+# --- codex_glyph ---
+assert_codex "🟢" "• Waiting for background terminal"
+assert_codex "🟢" "  • WAITING FOR BACKGROUND TERMINALS (2m 10s)"
+assert_codex "🟢" $'• Waiting for background terminal\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n'
+assert_codex "🟡" "› User mentioned: Waiting for background terminal"
+assert_codex "🟢" "• Working (12s • esc to interrupt)"
+assert_codex "🔴" "Would you like to continue?"
 
 # 新版 Codex 在执行中可能继续显示输入框；pane_title 的 spinner 才表示在跑。
-[ "$(codex_glyph $'• I’m tracking some log details…\n\n› Ask Codex to do anything' '⠙ 检查 Codex 执行状态 | tui-agent-hud')" = "🟢" ]
-[ "$(codex_glyph $'• I’m tracking some log details…\n\n› Ask Codex to do anything' '检查 Codex 执行状态 | tui-agent-hud')" = "🟡" ]
+assert_codex "🟢" $'• I’m tracking some log details…\n\n› Ask Codex to do anything' '⠙ 检查 Codex 执行状态 | tui-agent-hud'
+assert_codex "🟡" $'• I’m tracking some log details…\n\n› Ask Codex to do anything' '检查 Codex 执行状态 | tui-agent-hud'
 
-eval "$(sed -n '/^pick_agent()/,/^}/p; /^is_cc_pane()/,/^}/p' "$ROOT/bin/agent-watch")"
+# --- gemini_glyph (Antigravity CLI `agy` & Google `gemini` CLI) ---
+# agy 运行中（带底部大量空行）
+assert_gemini "🟢" $'● Running (ls -la)\n⣾  Running command... 1s\n────────────\n>\n────────────\nesc to cancel                    auto · Gemini 4 Neon · high\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n'
+assert_gemini "🟢" $'● Running (workflowctl.py)\n⡿  Reading file...\n────────────\n>\n────────────\nesc to cancel                    auto · Gemini 4 Neon · high'
+# agy 运行中即使较早正文提过审批字样，也不误判为 🔴
+assert_gemini "🟢" $'Earlier log: Approval Required\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\n⣾  Thinking...\n────────────\n>\n────────────\nesc to cancel                    auto · Gemini 4 Neon · high'
+# agy 空闲态（即使助手回复正文包含 Approval Required / esc to cancel / 1. Yes, grant permission 也不误判）
+assert_gemini "🟡" $'  已增加对 Approval Required、Yes, grant permission 和 esc to cancel 的识别。\n  1. Yes, grant permission\n────────────\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n────────────\n? for shortcuts                  auto · Gemini 4 Neon · high\n\n\n\n'
+# agy 审批 / 权限 / 信任 / 选择题 / 认证弹窗（即使底栏含 esc to cancel，🔴 优先）
+assert_gemini "🔴" $'Approval Required\nRun this command?\n> 1. Yes, grant permission\n  2. Reject\nesc to cancel'
+assert_gemini "🔴" $'Do you trust the contents of this project?\n1. Yes, grant permission\n2. No\nEnter to confirm'
+assert_gemini "🔴" $'Select target environment:\n1. Staging\n2. Production\nSpace to toggle · Enter to submit · esc to cancel'
+assert_gemini "🔴" $'Status [Auth Needed]\n? for shortcuts                  auto · Gemini 4 Neon · high'
+# Google gemini CLI 运行 / 审批 / 空闲
+assert_gemini "🟢" $'⠙ Responding... (esc to cancel, 4s)'
+assert_gemini "🔴" $'Apply this change?\n● 1. Yes, allow once\n  2. Yes, allow always\nesc to cancel'
+assert_gemini "🟡" $'Done.\n> Type your message or @path/to/file'
+
+# --- pane_exists (tmux 3.7c 死 pane 返回空字符串且 exit 0 回归) ---
+PANE=%740
+tmux() {
+  if [ "$1" = display-message ]; then
+    printf '%s' "$HUD_TEST_DISPLAY"
+    return "$HUD_TEST_DISPLAY_RC"
+  fi
+  [ "$1" = capture-pane ] && printf '%s\n' "$HUD_TEST_CAPTURE"
+}
+HUD_TEST_DISPLAY=%740
+HUD_TEST_DISPLAY_RC=0
+pane_exists
+HUD_TEST_DISPLAY=""
+HUD_TEST_DISPLAY_RC=0
+if pane_exists; then
+  echo 'dead pane returning empty stdout with rc=0 was incorrectly treated as alive' >&2
+  exit 1
+fi
+HUD_TEST_DISPLAY=%999
+HUD_TEST_DISPLAY_RC=0
+if pane_exists; then
+  echo 'mismatched pane_id was incorrectly treated as alive' >&2
+  exit 1
+fi
+
+# --- pick_agent & is_cc_pane ---
 PANE=%1
 AGENT=auto
 pane_cmd() { printf '%s\n' "$HUD_TEST_COMMAND"; }
-tmux() { [ "$1" = capture-pane ] && printf '%s\n' "$HUD_TEST_CAPTURE"; }
+
 HUD_TEST_COMMAND=Python
 HUD_TEST_CAPTURE='Ask Codex to do anything'
-[ "$(pick_agent)" = codex ]
+assert_eq "pick python codex" "codex" "$(pick_agent)"
 is_cc_pane
+
+HUD_TEST_COMMAND=agy
+HUD_TEST_CAPTURE='anything'
+assert_eq "pick agy" "gemini" "$(pick_agent)"
+is_cc_pane
+
+HUD_TEST_COMMAND=gemini
+HUD_TEST_CAPTURE='anything'
+assert_eq "pick gemini" "gemini" "$(pick_agent)"
+is_cc_pane
+
+HUD_TEST_COMMAND=Python
+HUD_TEST_CAPTURE=$'      ▄▀▀▄        Antigravity CLI 1.5.20\n? for shortcuts   auto · Gemini 4 Neon · high'
+assert_eq "pick python agy banner" "gemini" "$(pick_agent)"
+is_cc_pane
+
+HUD_TEST_COMMAND=Python
+HUD_TEST_CAPTURE=$'some reply\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n? for shortcuts   auto · Gemini 4 Neon · high'
+assert_eq "pick python agy scrolled" "gemini" "$(pick_agent)"
+is_cc_pane
+
+HUD_TEST_COMMAND=node
+HUD_TEST_CAPTURE=$'Using: 1 GEMINI.md\n> Type your message or @path/to/file'
+assert_eq "pick node gemini-cli" "gemini" "$(pick_agent)"
+is_cc_pane
+
+HUD_TEST_COMMAND=node
+HUD_TEST_CAPTURE='OpenAI Codex'
+assert_eq "pick node codex" "codex" "$(pick_agent)"
+is_cc_pane
+
+AGENT=agy
+HUD_TEST_COMMAND=zsh
+HUD_TEST_CAPTURE=''
+assert_eq "explicit AGENT=agy" "gemini" "$(pick_agent)"
+AGENT=auto
+
+HUD_TEST_COMMAND=Python
 HUD_TEST_CAPTURE='ordinary Python output'
 if is_cc_pane; then
   echo 'ordinary Python pane was incorrectly recognized as an agent' >&2
   exit 1
 fi
+
+# --- agent-hud-title strip_leading_spinner ---
+assert_eq "strip codex spinner" "梳理开发自测与提测流程 | lang" "$(strip_leading_spinner '⠇ 梳理开发自测与提测流程 | lang')"
+assert_eq "keep codex idle title" "查看模拟器资源使用状态 | lang" "$(strip_leading_spinner '查看模拟器资源使用状态 | lang')"
+assert_eq "keep agy title" "agy --dangerously-skip-permissions" "$(strip_leading_spinner 'agy --dangerously-skip-permissions')"
+assert_eq "strip claude glyph" "Fix OAuth loop" "$(strip_leading_spinner '✳ Fix OAuth loop')"
+assert_eq "keep hostname" "wangliangdeMacBook-Pro.local" "$(strip_leading_spinner 'wangliangdeMacBook-Pro.local')"
 
 echo "agent-watch glyph checks passed"

@@ -33,4 +33,4 @@ fi
 
 echo "✅ 已卸载 tui-agent-hud（tmux 底栏 + wrapper 已撤，watcher 已停）"
 echo "→ 标题缓存保留在 $STATE_DIR/title（如需清：rm -rf \"$STATE_DIR\"）"
-echo "→ 当前 shell 里 wrapper 函数仍在，重开 shell 或 unset -f claude codex 清除"
+echo "→ 当前 shell 里 wrapper 函数仍在，重开 shell 或 unset -f claude codex gemini agy 清除"

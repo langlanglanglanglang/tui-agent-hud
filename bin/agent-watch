@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # agent-watch — 单窗自监听（去中心化）。
 #
-# 每个 Claude Code / Codex 交互窗口旁挂一个 agent-watch，**只盯自己这一个 pane**：
+# 每个 Claude Code / Codex / Gemini (agy / gemini) 交互窗口旁挂一个 agent-watch，**只盯自己这一个 pane**：
 #   - capture 自己 → 判 🟢在跑 / 🟡等输入 / 🔴卡住 → rename 自己的 window
 #   - 自己的 pane 关闭 → 自动退出（无孤儿、无跨窗、无抢名）
 #
@@ -12,7 +12,7 @@
 #   agent-watch [pane_id]          # 缺省用 $TMUX_PANE（由启动它的窗口注入）
 # 环境变量：
 #   CC_HUD_INTERVAL   轮询间隔秒，默认 4
-#   CC_HUD_AGENT      claude | codex | auto，默认 auto（按 pane_current_command 猜）
+#   CC_HUD_AGENT      claude | codex | gemini | agy | auto，默认 auto（按 pane_current_command 与内容识别）
 set -uo pipefail
 
 PANE="${1:-${TMUX_PANE:-}}"
@@ -68,17 +68,47 @@ shutdown() {
 trap cleanup_lock EXIT
 trap shutdown HUP INT TERM
 
+# tmux 3.7+ 对已销毁 pane 执行 display-message 可能返回空字符串且 exit 0，
+# 必须比对返回的 pane_id 与目标 $PANE 一致，避免孤儿 watcher 永驻泄漏。
+pane_exists() {
+  local current_id
+  current_id=$(tmux display-message -t "$PANE" -p '#{pane_id}' 2>/dev/null) || return 1
+  [ "$current_id" = "$PANE" ]
+}
+
 pane_cmd() { tmux display-message -t "$PANE" -p '#{pane_current_command}' 2>/dev/null; }
 
+is_gemini_capture() {
+  local cap="$1"
+  printf '%s' "$cap" | grep -qE \
+    'Antigravity CLI|Gemini CLI|Type your message or @path/to/file|Auto mode: edits & safe commands auto-approved|\(shift\+tab to cycle\)|Using: [0-9]+ GEMINI\.md|shift\+tab to accept edits' \
+    && return 0
+  printf '%s' "$cap" | grep -qE '(esc to cancel|\? for shortcuts).*(Gemini|auto ·|plan ·|ask ·)' \
+    && return 0
+  return 1
+}
+
 pick_agent() {
-  [ "$AGENT" != "auto" ] && { echo "$AGENT"; return; }
-  local c; c=$(pane_cmd | tr '[:upper:]' '[:lower:]')
-  case "$c" in
-    *codex*|node) echo codex; return ;;   # npm 全局 codex 在 tmux 里常显示为 node
+  case "$AGENT" in
+    agy|gemini)   echo gemini; return ;;
+    claude|codex) echo "$AGENT"; return ;;
+    auto)         ;;
+    *)            echo "$AGENT"; return ;;
   esac
-  # 任务入口通过 Python worker 启动 Codex，此时 pane_current_command 是 Python。
-  local cap; cap=$(tmux capture-pane -p -t "$PANE" 2>/dev/null)
-  [[ "$cap" == *'Ask Codex to do anything'* ]] && { echo codex; return; }
+  local c cap
+  c=$(pane_cmd | tr '[:upper:]' '[:lower:]')
+  case "$c" in
+    *agy*|*gemini*) echo gemini; return ;;
+    *codex*)        echo codex; return ;;
+    *claude*)       echo claude; return ;;
+  esac
+  # 任务入口通过 Python worker 启动，或通过 npm/node 启动 CLI，此时 pane_current_command 是 Python/node。
+  cap="${1:-$(tmux capture-pane -p -t "$PANE" 2>/dev/null)}"
+  is_gemini_capture "$cap" && { echo gemini; return; }
+  [[ "$cap" == *'Ask Codex to do anything'* || "$cap" == *'OpenAI Codex'* ]] && { echo codex; return; }
+  case "$c" in
+    node) echo codex; return ;;   # npm 全局 codex 在 tmux 里常显示为 node
+  esac
   echo claude
 }
 
@@ -104,7 +134,7 @@ codex_glyph() {
   local t="$1"
   local pane_title="${2:-}"
   local tail_text
-  tail_text=$(printf '%s\n' "$t" | tail -n 12)
+  tail_text=$(printf '%s\n' "$t" | awk 'NF' | tail -n 12)
   # 新版 Codex 执行中仍保留输入框，运行 spinner 只出现在 tmux pane_title。
   # 限定标题开头的 Braille spinner，避免把正文里的项目符号当成运行态。
   case "$pane_title" in
@@ -127,26 +157,100 @@ codex_glyph() {
   echo "🟡"
 }
 
-# 自检：本 pane 在跑 cc/codex 吗？否则退出——供 tmux hook 无脑对任意新窗/切窗调用，
+# gemini（含 Antigravity CLI `agy` 与 Google `gemini` CLI）：
+#   空闲=`? for shortcuts`（无认证阻断）；
+#   在跑=活动运行区（底部 `esc to cancel` + Braille spinner）/ 标题 spinner / 重试；
+#   卡住=审批/权限/信任/登录/选择题浮层（优先于纯 `esc to cancel` 判定）。
+gemini_glyph() {
+  local t="$1"
+  local pane_title="${2:-}"
+  local tail_text bottom_lines last_line active_tail
+  tail_text=$(printf '%s\n' "$t" | awk 'NF' | tail -n 12)
+  bottom_lines=$(printf '%s\n' "$tail_text" | tail -n 4)
+  active_tail=$(printf '%s\n' "$tail_text" | tail -n 8)
+  last_line=$(printf '%s\n' "$tail_text" | tail -n 1)
+
+  # 🟡 明确处于普通聊天空闲底栏（`? for shortcuts`），避免助手正文里引用审批/运行文案引起误判。
+  if printf '%s\n' "$last_line" | grep -qE '^[[:space:]]*\? for shortcuts'; then
+    if printf '%s\n' "$bottom_lines" | grep -qiE '\[Auth Needed\]'; then
+      echo "🔴"
+      return
+    fi
+    echo "🟡"
+    return
+  fi
+
+  # 🟢 Antigravity CLI 明确处于执行区（底栏 `esc to cancel` + 近 6 行含活动 Braille spinner 且无确认文案）。
+  if printf '%s\n' "$last_line" | grep -qiE 'esc to cancel' \
+    && printf '%s\n' "$active_tail" | grep -qE '^[[:space:]]*(⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷)[[:space:]]+' \
+    && ! printf '%s\n' "$active_tail" | grep -qiE 'Waiting for user confirmation|Approval Required|Yes, grant permission|Enter to (confirm|select|submit)'; then
+    echo "🟢"
+    return
+  fi
+
+  # 🔴 需你处理：审批/权限/信任/认证/选项确认。优先于兜底 `esc to cancel`，避免确认弹窗被判成在跑。
+  if printf '%s\n' "$tail_text" | grep -qiE \
+    'Approval Required|Yes, grant permission|Yes, run command|Do you trust the contents of this project\?|requires permission to read, edit, and execute files here|\[Auth Needed\]|Waiting for user confirmation|Yes, allow once|Yes, allow always|Allow for this session|Enter to (confirm|continue|select|submit)|Press Enter to|to confirm ·| to select|Space to toggle|esc to (dismiss|reject|decline)'; then
+    echo "🔴"
+    return
+  fi
+  if printf '%s\n' "$tail_text" | grep -qiE '^[[:space:]]*(❯|›|>|●|○)?[[:space:]]*1\.[[:space:]]*(Yes|Allow|Approve|Trust)'; then
+    echo "🔴"
+    return
+  fi
+  if ! printf '%s\n' "$bottom_lines" | grep -qiE 'Type your message or @path/to/file'; then
+    if printf '%s\n' "$tail_text" | grep -qiE \
+      '(Run this command|Allow access to this URL|Allow calling this tool|Apply this change)\?|Do you want to (run|execute|allow|continue|proceed)|Allow once|Allow always|Trust this (workspace|directory|folder)|Select an option|login required'; then
+      echo "🔴"
+      return
+    fi
+  fi
+
+  # 🟢 在跑：标题 spinner / 底部状态栏 esc to cancel / 活动 Braille spinner 行 / 重试提示。
+  case "$pane_title" in
+    '⠋ '*|'⠙ '*|'⠹ '*|'⠸ '*|'⠼ '*|'⠴ '*|'⠦ '*|'⠧ '*|'⠇ '*|'⠏ '*|'⣾ '*|'⣽ '*|'⣻ '*|'⢿ '*|'⡿ '*|'⣟ '*|'⣯ '*|'⣷ '*)
+      echo "🟢"
+      return
+      ;;
+  esac
+  if printf '%s\n' "$bottom_lines" | grep -qiE 'esc to cancel|esc to interrupt|Ctrl-C to stop'; then
+    echo "🟢"
+    return
+  fi
+  if printf '%s\n' "$tail_text" | grep -qE '^[[:space:]]*(⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷)[[:space:]]+'; then
+    echo "🟢"
+    return
+  fi
+  if printf '%s\n' "$tail_text" | grep -qiE 'Retrying in [0-9]'; then
+    echo "🟢"
+    return
+  fi
+
+  # 🟡 其它：空闲等你输入
+  echo "🟡"
+}
+
+# 自检：本 pane 在跑 cc/codex/gemini(agy) 吗？否则退出——供 tmux hook 无脑对任意新窗/切窗调用，
 # 纯 shell 窗被挂上来也会立刻自退，不浪费进程。
 is_cc_pane() {
   local c cap
   c=$(pane_cmd | tr '[:upper:]' '[:lower:]')
-  case "$c" in *claude*|*codex*|node) return 0 ;; esac
+  case "$c" in *claude*|*codex*|*gemini*|*agy*|node) return 0 ;; esac
   cap=$(tmux capture-pane -p -t "$PANE" 2>/dev/null)
+  is_gemini_capture "$cap" && return 0
   [[ "$cap" == *'Ask Codex to do anything'* ]] && return 0
   printf '%s' "$cap" | grep -qE 'Claude Code|bypass permissions|OpenAI Codex|esc to interrupt' && return 0
   return 1
 }
-# task 入口可能先创建占位 pane，hook 会早于 Codex TUI 启动。
+# task 入口可能先创建占位 pane，hook 会早于 Agent TUI 启动。
 if ! is_cc_pane; then
   name=$(tmux display-message -t "$PANE" -p '#{window_name}' 2>/dev/null || true)
   name=$(printf '%s' "$name" | sed -E 's/^[🟢🟡🔴][[:space:]]+//')
   case "$name" in
-    task-*|epic-*)
+    task-*|tasks-*|epic-*)
       tries=0
       while [ "$tries" -lt 30 ] && ! is_cc_pane; do
-        tmux display-message -t "$PANE" -p '#{pane_id}' >/dev/null 2>&1 || exit 0
+        pane_exists || exit 0
         sleep 1
         tries=$((tries + 1))
       done
@@ -156,22 +260,30 @@ fi
 is_cc_pane || exit 0
 
 # 主循环：pane 存活期间刷；pane 消失（窗口关）→ while 条件失败 → 退出 → trap 清 pidfile
-while tmux display-message -t "$PANE" -p '#{pane_id}' >/dev/null 2>&1; do
+while pane_exists; do
   win=$(tmux display-message -t "$PANE" -p '#{window_id}' 2>/dev/null)  || break
   name=$(tmux display-message -t "$PANE" -p '#{window_name}' 2>/dev/null) || break
+  [ -n "$win" ] && [ -n "$name" ] || break
   # 剥前导字形 + 取核心 base（兼容历史 base·xxx 格式）
   base=$(printf '%s' "$name" | sed -E 's/^[🟢🟡🔴][[:space:]]+//; s/·.*//')
-  # 对本窗刷红绿灯。agent-watch 由 wrapper 只在 cc/codex 窗启动，故无需再按窗名过滤——
+  # 对本窗刷红绿灯。agent-watch 只在受支持的 agent 窗运行，故无需再按窗名过滤——
   # 不管窗叫 task-XXXX 还是 workflow / memory 等自定义名，都在原 base 前加/换字形。
   if [ -n "$base" ]; then
-    ag=$(pick_agent)
     cap=$(tmux capture-pane -p -t "$PANE" 2>/dev/null || true)
-    if [ "$ag" = codex ]; then
-      pane_title=$(tmux display-message -t "$PANE" -p '#{pane_title}' 2>/dev/null || true)
-      g=$(codex_glyph "$cap" "$pane_title")
-    else
-      g=$(claude_glyph "$cap")
-    fi
+    ag=$(pick_agent "$cap")
+    case "$ag" in
+      codex)
+        pane_title=$(tmux display-message -t "$PANE" -p '#{pane_title}' 2>/dev/null || true)
+        g=$(codex_glyph "$cap" "$pane_title")
+        ;;
+      gemini|agy)
+        pane_title=$(tmux display-message -t "$PANE" -p '#{pane_title}' 2>/dev/null || true)
+        g=$(gemini_glyph "$cap" "$pane_title")
+        ;;
+      *)
+        g=$(claude_glyph "$cap")
+        ;;
+    esac
     newname="$g $base"
     [ "$newname" != "$name" ] && tmux rename-window -t "$win" "$newname" 2>/dev/null
   fi

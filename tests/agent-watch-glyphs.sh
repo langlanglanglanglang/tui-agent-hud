@@ -54,6 +54,22 @@ assert_gemini "🟢" $'● Running (workflowctl.py)\n⡿  Reading file...\n─�
 assert_gemini "🟢" $'Earlier log: Approval Required\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\n⣾  Thinking...\n────────────\n>\n────────────\nesc to cancel                    auto · Gemini 4 Neon · high'
 # agy 运行中带长步骤清单（spinner 距底部超过 10 行）或用户正在预输入下一条消息
 assert_gemini "🟢" $'⣷  1/6 steps · Reading file... 1s\n  ⎿  ✓ step 1\n     ● step 2\n     ○ step 3\n     ○ step 4\n     ○ step 5\n     ○ step 6\n────────────\n> 跑完再看下测试\n────────────\nesc to cancel                    auto · Gemini 4 Neon · high'
+# agy 派发子代理等待回执：主回合底栏已回到 `? for shortcuts`，但下方托盘与底栏计数显示子代理仍在执行 → 🟢
+assert_gemini "🟢" $'  已派发第二轮三方方案评审，等待回执。\n────────────\n>\n────────────\n  ● Agent(research: Delivery Plan R2 Reviewer Correctness) · Gemini 4 Neon  Reading file · 3m25s\n  ● Agent(research: Delivery Plan R2 Reviewer Minimality) · Gemini 4 Neon  Running command · 3m26s\n  ● Agent(research: Delivery Plan R2 Reviewer Scope) · Gemini 4 Neon  Running command · 3m27s\n────────────\n? for shortcuts                  auto · Gemini 4 Neon · high · 3 subagent(s)'
+# agy 子代理托盘无底线/无底栏截断场景同样识别为 🟢
+assert_gemini "🟢" $'  已派发第二轮三方方案评审，等待回执。\n────────────\n>\n────────────\n  ● Agent(research: Delivery Plan R2 Reviewer Correctness) · Gemini 4 Neon  Reading file · 3m25s\n  ● Agent(research: Delivery Plan R2 Reviewer Minimality) · Gemini 4 Neon  Running command · 3m26s'
+# agy 子代理执行中，用户同时正在输入、选中文本或打开 `/` 补全 / `!` bash 模式，仍保持 🟢
+assert_gemini "🟢" $'────────────\n> 等评审完再合并\n────────────\n  ● Agent(research: Reviewer) · Gemini 4 Neon  Reading file · 1m10s\n────────────\nHold Shift (or Alt) to select text               auto · Gemini 4 Neon · high · 1 subagent(s)'
+assert_gemini "🟢" $'  历史正文提过 Approval Required\n────────────\n! ls -la\n────────────\n  ● Agent(research: Reviewer) · Gemini 4 Neon  Reading file · 1m10s\n────────────\n activated bash mode · esc to cancel'
+# agy 子代理与主回合同时执行中
+assert_gemini "🟢" $'⢿  3/6 steps · Working...\n────────────\n>\n────────────\n  ● Agent(research: Code Scope Reviewer R1) · Gemini 4 Neon  Generating · 4h32m42s\n────────────\nesc to cancel                    auto · Gemini 4 Neon · high · 1 subagent(s)'
+# agy 后台命令任务执行中（主回合已结束等待完成通知）→ 🟢
+assert_gemini "🟢" $'  已启动后台测试任务，等待执行完成。\n────────────\n>\n────────────\n  ● [14:40:40] pytest tests/ ... running\n────────────\n? for shortcuts                  auto · Gemini 4 Neon · high · 1 task(s) · /tasks'
+# agy 历史正文引用 `● Agent(...)` / `3 subagent(s)` 或上一轮用户消息分隔线，但当前无托盘且底栏空闲 → 🟡
+assert_gemini "🟡" $'────────────\n> 合入\n  已修复子代理识别：\n  ● Agent(research: Reviewer) · Gemini 4 Neon  Reading file · 3m25s\n  以及底栏的 auto · Gemini 4 Neon · high · 3 subagent(s)。\n────────────\n>\n────────────\n? for shortcuts                  auto · Gemini 4 Neon · high'
+# agy 子代理运行中遇到认证/审批阻断，🔴 依然优先
+assert_gemini "🔴" $'────────────\n>\n────────────\n  ● Agent(research: Reviewer) · Gemini 4 Neon  Reading file · 1m10s\n────────────\n[Auth Needed]\n? for shortcuts                  auto · Gemini 4 Neon · high · 1 subagent(s)'
+assert_gemini "🔴" $'────────────\n> 帮我执行这个命令\n────────────\nApproval Required\nRun this command?\n> 1. Yes, grant permission\n  2. Reject\n────────────\nesc to cancel                    auto · Gemini 4 Neon · high · 1 subagent(s)'
 # agy 空闲态（即使助手回复正文包含 Approval Required / esc to cancel / 1. Yes, grant permission 也不误判）
 assert_gemini "🟡" $'  已增加对 Approval Required、Yes, grant permission 和 esc to cancel 的识别。\n  1. Yes, grant permission\n────────────\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n────────────\n? for shortcuts                  auto · Gemini 4 Neon · high\n\n\n\n'
 # agy 输入中：`? for shortcuts` 消失，上方历史正文含审批关键词或 Markdown 分隔线也不得误判为 🔴
@@ -141,6 +157,11 @@ is_cc_pane
 HUD_TEST_COMMAND=Python
 HUD_TEST_CAPTURE=$'some reply\n────────────\n> 正在输入中\n────────────\n                                 auto · Gemini 4 Neon · high'
 assert_eq "pick python agy typing" "gemini" "$(pick_agent)"
+is_cc_pane
+
+HUD_TEST_COMMAND=Python
+HUD_TEST_CAPTURE=$'some reply\n────────────\n>\n────────────\n  ● Agent(research: Reviewer) · Gemini 4 Neon  Reading file · 3m25s'
+assert_eq "pick python agy subagents" "gemini" "$(pick_agent)"
 is_cc_pane
 
 HUD_TEST_COMMAND=node

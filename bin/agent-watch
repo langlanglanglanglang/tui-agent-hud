@@ -87,6 +87,8 @@ is_gemini_capture() {
     && return 0
   printf '%s' "$cap" | grep -qE '(auto|plan|ask|default|accept-edits)[[:space:]]*·[[:space:]]*Gemini' \
     && return 0
+  printf '%s' "$cap" | grep -qE '^[[:space:]]*●[[:space:]]+Agent\([^)]*\)[[:space:]]*·[[:space:]]*Gemini' \
+    && return 0
   return 1
 }
 
@@ -174,25 +176,60 @@ gemini_glyph() {
   last_line=$(printf '%s\n' "$tail_text" | tail -n 1)
 
   local spinner_re='^[[:space:]]*(⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷)[[:space:]]+'
+  local active_subagent_re='^[[:space:]]*●[[:space:]]+Agent\('
+  local subagent_count_re='·[[:space:]]+[1-9][0-9]*[[:space:]]+subagent(\(s\)|s)?([[:space:]]|$)'
+  local bg_task_re='^[[:space:]]*●[[:space:]]+\[[0-9]{2}:[0-9]{2}:[0-9]{2}\]'
 
   # 1) 优先识别底部聊天输入区：
-  #    - Antigravity CLI: `────` / `> ...`（或 `! ...`）/ `────` + footer
+  #    - Antigravity CLI: `────` / `> ...`（或 `! ...`）/ `────` [+ 活动子代理/后台任务托盘 / `────`] + footer
   #    - Google Gemini CLI: `╭────╮` / `│ > ... │` / `╰────╯` + footer
-  local composer_bounds r1 r2 total composer_kind
+  local composer_bounds r1 r2 r3 total composer_kind
   composer_bounds=$(printf '%s\n' "$non_empty" | awk '
     { lines[NR] = $0 }
     END {
-      r1 = 0; r2 = 0
-      # agy 输入框：列 0 起的水平线（排除正文中缩进的 Markdown 分隔线 `  ──────`）
-      for (i = NR; i >= 1 && i >= NR - 40; i--) {
+      # 收集底部最多 3 条列 0 起的水平分隔线（排除正文中缩进的 Markdown 分隔线 `  ──────`）
+      n = 0
+      for (i = NR; i >= 1 && i >= NR - 60; i--) {
         if (lines[i] ~ /^(──────────)(─)*[[:space:]]*$/) {
-          if (r2 == 0) { r2 = i }
-          else { r1 = i; break }
+          divs[++n] = i
+          if (n == 3) break
         }
       }
-      if (r1 > 0 && r2 > r1 + 1 && NR - r2 <= 12) {
-        print "agy", r1, r2, NR
-        exit 0
+      if (n >= 2) {
+        d1 = divs[1]; d2 = divs[2]
+        if (d1 > d2 + 1 && NR - d1 <= 12) {
+          # 普通输入框：最后两条分隔线直接包裹 `>` / `!`
+          if (lines[d2 + 1] ~ /^[[:space:]]*[>!]/) {
+            print "agy", d2, d1, 0, NR
+            exit 0
+          }
+          # 带活动子代理/后台任务托盘：输入框在 (d3, d2)，托盘在 (d2, d1)，底栏在 d1 之后
+          if (n == 3) {
+            d3 = divs[3]
+            if (d2 > d3 + 1 && d1 - d2 <= 40 && lines[d3 + 1] ~ /^[[:space:]]*[>!]/) {
+              is_tray = 0
+              has_prompt = 0
+              for (j = d2 + 1; j < d1; j++) {
+                if (lines[j] ~ /^[[:space:]]*●[[:space:]]+(Agent\(|\[[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\])/) {
+                  is_tray = 1
+                }
+                if (lines[j] ~ /Approval Required|Yes, grant permission|Waiting for user confirmation|Do you trust the contents of this project\?/ \
+                  || lines[j] ~ /^[[:space:]]*(❯|›|>|●|○)?[[:space:]]*1\.[[:space:]]*(Yes|Allow|Approve|Trust)/) {
+                  has_prompt = 1
+                }
+              }
+              for (j = d1 + 1; j <= NR; j++) {
+                if (lines[j] ~ /·[[:space:]]+[1-9][0-9]*[[:space:]]+subagent/) {
+                  is_tray = 1
+                }
+              }
+              if (is_tray && !has_prompt) {
+                print "agy", d3, d2, d1, NR
+                exit 0
+              }
+            }
+          }
+        }
       }
       # Google gemini CLI 圆角输入框
       r1 = 0; r2 = 0
@@ -205,21 +242,31 @@ gemini_glyph() {
         }
       }
       if (r1 > 0 && r2 > r1 + 1 && NR - r2 <= 6) {
-        print "gemini", r1, r2, NR
+        print "gemini", r1, r2, 0, NR
         exit 0
       }
     }
   ')
 
   if [ -n "$composer_bounds" ]; then
-    read -r composer_kind r1 r2 total <<< "$composer_bounds"
-    local composer_body composer_first composer_footer above_composer
+    read -r composer_kind r1 r2 r3 total <<< "$composer_bounds"
+    local composer_body composer_first composer_tray composer_footer above_composer
     composer_body=$(printf '%s\n' "$non_empty" | sed -n "$((r1 + 1)),$((r2 - 1))p")
     composer_first=$(printf '%s\n' "$composer_body" | head -n 1)
-    if [ "$r2" -lt "$total" ]; then
-      composer_footer=$(printf '%s\n' "$non_empty" | sed -n "$((r2 + 1)),${total}p")
+    if [ "$r3" -gt 0 ]; then
+      composer_tray=$(printf '%s\n' "$non_empty" | sed -n "$((r2 + 1)),$((r3 - 1))p")
+      if [ "$r3" -lt "$total" ]; then
+        composer_footer=$(printf '%s\n' "$non_empty" | sed -n "$((r3 + 1)),${total}p")
+      else
+        composer_footer=""
+      fi
     else
-      composer_footer=""
+      composer_tray=""
+      if [ "$r2" -lt "$total" ]; then
+        composer_footer=$(printf '%s\n' "$non_empty" | sed -n "$((r2 + 1)),${total}p")
+      else
+        composer_footer=""
+      fi
     fi
     if [ "$r1" -gt 1 ]; then
       above_composer=$(printf '%s\n' "$non_empty" | sed -n "1,$((r1 - 1))p" | tail -n 16)
@@ -243,6 +290,24 @@ gemini_glyph() {
           return
           ;;
       esac
+
+      # 存在运行中的子代理或后台命令任务：主回合等待回执时底栏会回到 `? for shortcuts`，但整体仍在执行 → 🟢。
+      local tray_and_footer
+      tray_and_footer=$(printf '%s\n%s\n' "$composer_tray" "$composer_footer")
+      if printf '%s\n' "$tray_and_footer" | grep -qE "$active_subagent_re" \
+        || printf '%s\n' "$composer_footer" | grep -qiE "$subagent_count_re" \
+        || (printf '%s\n' "$tray_and_footer" | grep -qE "$bg_task_re" \
+            && printf '%s\n' "$tray_and_footer" | grep -qiE '(^|[[:space:]])running[[:space:]]*$'); then
+        if printf '%s\n' "$composer_footer" | grep -qiE 'esc to cancel|esc to interrupt|Ctrl-C to stop' \
+          && ! printf '%s\n' "$composer_footer" | grep -qiE 'activated bash mode|enter Select[[:space:]]*·[[:space:]]*tab Complete' \
+          && ! printf '%s\n' "$above_composer" | grep -qE "$spinner_re" \
+          && printf '%s\n' "$above_composer" | tail -n 8 | grep -qiE 'Waiting for user confirmation|Approval Required|Yes, grant permission|Do you trust the contents of this project\?'; then
+          echo "🔴"
+          return
+        fi
+        echo "🟢"
+        return
+      fi
 
       # `/` / `@` 补全弹层与 `!` bash 输入模式自带 `esc to cancel`，本身只是输入态；
       # 仅当输入框上方仍有活动 spinner 时才说明后台回合正在运行。
@@ -294,6 +359,11 @@ gemini_glyph() {
       echo "🔴"
       return
     fi
+    if printf '%s\n' "$bottom_lines" | grep -qiE "$subagent_count_re" \
+      || printf '%s\n' "$bottom_lines" | grep -qE "$active_subagent_re"; then
+      echo "🟢"
+      return
+    fi
     echo "🟡"
     return
   fi
@@ -316,13 +386,20 @@ gemini_glyph() {
     fi
   fi
 
-  # 4) 🟢 在跑：标题 spinner / 底部状态栏 esc to cancel / 活动 Braille spinner 行 / 重试提示。
+  # 4) 🟢 在跑：标题 spinner / 活跃子代理或后台命令 / 底部状态栏 esc to cancel / 活动 Braille spinner 行 / 重试提示。
   case "$pane_title" in
     '⠋ '*|'⠙ '*|'⠹ '*|'⠸ '*|'⠼ '*|'⠴ '*|'⠦ '*|'⠧ '*|'⠇ '*|'⠏ '*|'⣾ '*|'⣽ '*|'⣻ '*|'⢿ '*|'⡿ '*|'⣟ '*|'⣯ '*|'⣷ '*)
       echo "🟢"
       return
       ;;
   esac
+  if printf '%s\n' "$tail_text" | grep -qE "$active_subagent_re" \
+    || printf '%s\n' "$bottom_lines" | grep -qiE "$subagent_count_re" \
+    || (printf '%s\n' "$tail_text" | grep -qE "$bg_task_re" \
+        && printf '%s\n' "$tail_text" | grep -qiE '(^|[[:space:]])running[[:space:]]*$'); then
+    echo "🟢"
+    return
+  fi
   if printf '%s\n' "$bottom_lines" | grep -qiE 'esc to cancel|esc to interrupt|Ctrl-C to stop'; then
     if ! printf '%s\n' "$bottom_lines" | grep -qiE 'activated bash mode|enter Select[[:space:]]*·[[:space:]]*tab Complete'; then
       echo "🟢"

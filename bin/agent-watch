@@ -89,6 +89,8 @@ is_gemini_capture() {
     && return 0
   printf '%s' "$cap" | grep -qE '^[[:space:]]*●[[:space:]]+Agent\([^)]*\)[[:space:]]*·[[:space:]]*Gemini' \
     && return 0
+  printf '%s' "$cap" | grep -qE '↑/↓ Navigate[[:space:]]*·.*(enter (Select|Confirm|Submit)|esc Skip)' \
+    && return 0
   return 1
 }
 
@@ -159,6 +161,28 @@ codex_glyph() {
     return
   fi
   echo "🟡"
+}
+
+# 识别 Gemini / Antigravity CLI 正在等待用户确认、审批、认证或交互式选择的浮层文本。
+# 排除 `/` 与 `@` 补全菜单（其底栏固定带 `enter Select · tab Complete`），避免把输入态误判为 🔴。
+is_gemini_prompt_block() {
+  local block="$1"
+  [ -n "$block" ] || return 1
+  if printf '%s\n' "$block" | grep -qiE \
+    'Approval Required|Yes, grant permission|Yes, run command|Do you trust the contents of this project\?|requires permission to read, edit, and execute files here|\[Auth Needed\]|Waiting for user confirmation|Yes, allow once|Yes, allow always|Allow for this session|Enter to (confirm|continue|select|submit)|Press Enter to|to confirm ·|Space to toggle|esc to (dismiss|reject|decline)'; then
+    return 0
+  fi
+  if ! printf '%s\n' "$block" | grep -qiE 'enter Select[[:space:]]*·[[:space:]]*tab Complete' \
+    && printf '%s\n' "$block" | grep -qiE '(^[[:space:]]*|[[:space:]]·[[:space:]]+|[[:space:]]{2,})(enter (Confirm|Submit|Select)|space Toggle|esc (Skip|Reject|Decline|Dismiss))([[:space:]]*·|[[:space:]]{2,}|[[:space:]]*$)'; then
+    return 0
+  fi
+  if printf '%s\n' "$block" | grep -qE '^[[:space:]]*Question[[:space:]]+[0-9]+/[0-9]+:'; then
+    return 0
+  fi
+  if printf '%s\n' "$block" | grep -qiE '^[[:space:]]*(❯|›|>|●|○)?[[:space:]]*1\.[[:space:]]*(Yes|Allow|Approve|Trust)'; then
+    return 0
+  fi
+  return 1
 }
 
 # gemini（含 Antigravity CLI `agy` 与 Google `gemini` CLI）：
@@ -274,10 +298,14 @@ gemini_glyph() {
       above_composer=""
     fi
 
-    # 确认框内确为聊天输入框（首行提示符 `>`/`!` 或 `│ >`），而非框内审批选项菜单。
+    # 确认框内确为聊天输入框（首行提示符 `>`/`!` 或 `│ >`），而非框内审批选项菜单，
+    # 且分隔线下方并非正在等待用户处理的问答/选择/审批浮层（避免历史用户消息的 `────\n> ...`
+    # 与下方 `Question\n────` 误配成聊天输入框）。
     if printf '%s\n' "$composer_first" | grep -qE '^[[:space:]]*(│[[:space:]]*)?[>!]' \
       && ! printf '%s\n' "$composer_body" | grep -qiE 'Approval Required|Yes, grant permission|Waiting for user confirmation|Do you trust the contents of this project\?' \
-      && ! printf '%s\n' "$composer_first" | grep -qiE '^[[:space:]]*(│[[:space:]]*)?[>❯›●○][[:space:]]*1\.[[:space:]]*(Yes|Allow|Approve|Trust)([[:space:],.:!?]|$)'; then
+      && ! printf '%s\n' "$composer_first" | grep -qiE '^[[:space:]]*(│[[:space:]]*)?[>❯›●○][[:space:]]*1\.[[:space:]]*(Yes|Allow|Approve|Trust)([[:space:],.:!?]|$)' \
+      && ! is_gemini_prompt_block "$composer_tray" \
+      && ! is_gemini_prompt_block "$composer_footer"; then
 
       if printf '%s\n' "$composer_footer" | grep -qiE '\[Auth Needed\]'; then
         echo "🔴"
@@ -368,13 +396,8 @@ gemini_glyph() {
     return
   fi
 
-  # 3) 🔴 需你处理：审批/权限/信任/认证/选项确认弹窗（优先于兜底 `esc to cancel`）。
-  if printf '%s\n' "$tail_text" | grep -qiE \
-    'Approval Required|Yes, grant permission|Yes, run command|Do you trust the contents of this project\?|requires permission to read, edit, and execute files here|\[Auth Needed\]|Waiting for user confirmation|Yes, allow once|Yes, allow always|Allow for this session|Enter to (confirm|continue|select|submit)|enter Confirm|Press Enter to|to confirm ·|Space to toggle|esc to (dismiss|reject|decline)'; then
-    echo "🔴"
-    return
-  fi
-  if printf '%s\n' "$tail_text" | grep -qiE '^[[:space:]]*(❯|›|>|●|○)?[[:space:]]*1\.[[:space:]]*(Yes|Allow|Approve|Trust)'; then
+  # 3) 🔴 需你处理：审批/权限/信任/认证/选项确认/交互问答弹窗（优先于兜底 `esc to cancel`）。
+  if is_gemini_prompt_block "$tail_text"; then
     echo "🔴"
     return
   fi

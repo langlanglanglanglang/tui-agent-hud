@@ -7,7 +7,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 bash -n "$ROOT/bin/agent-watch" "$ROOT/bin/agent-hud-title" "$ROOT/bin/stop-agent-watchers" "$ROOT/install.sh" "$ROOT/uninstall.sh"
 
 # 只加载待测函数，避免启动真正的 tmux watcher。
-eval "$(sed -n '/^pane_exists()/,/^}/p; /^is_gemini_capture()/,/^}/p; /^pick_agent()/,/^}/p; /^codex_glyph()/,/^}/p; /^gemini_glyph()/,/^}/p; /^is_cc_pane()/,/^}/p' "$ROOT/bin/agent-watch")"
+eval "$(sed -n '/^pane_exists()/,/^}/p; /^is_gemini_capture()/,/^}/p; /^pick_agent()/,/^}/p; /^codex_glyph()/,/^}/p; /^is_gemini_prompt_block()/,/^}/p; /^gemini_glyph()/,/^}/p; /^is_cc_pane()/,/^}/p' "$ROOT/bin/agent-watch")"
 eval "$(sed -n '/^strip_leading_spinner()/,/^}/p' "$ROOT/bin/agent-hud-title")"
 
 assert_eq() {
@@ -90,6 +90,18 @@ assert_gemini "🔴" $'Approval Required\nRun this command?\n> 1. Yes, grant per
 assert_gemini "🔴" $'Accessing workspace:\n/tmp/demo\nDo you trust the contents of this project?\nAntigravity CLI requires permission to read, edit, and execute files here.\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm'
 assert_gemini "🔴" $'Do you trust the contents of this project?\n1. Yes, grant permission\n2. No\nEnter to confirm'
 assert_gemini "🔴" $'Select target environment:\n1. Staging\n2. Production\nSpace to toggle · Enter to submit · esc to cancel'
+# agy ask_question 交互式选择题（单题/多题/多选/Write-in/紧接历史用户消息/伴随子代理/长选项）均应为 🔴
+assert_gemini "🔴" $'Question 1/4: 1. snail-service 权益卡报表切回 OceanDB 时，如何处理 25 处硬编码的 snail. 库名前缀?\n\n> 1. (Recommended) 去掉 equity_report*.go 全部 25 处 snail. 前缀\n  2. 保留 snail. 显式库名前缀\n  3. Write-in...\n\n  ↑/↓ Navigate · → Next · enter Select · esc Skip\nesc to cancel'
+assert_gemini "🔴" $'Question\n────────────\n\nQuestion 2/4: 2. server 与 store-cash 的前置守卫如何处理？\n\n> 1. (Recommended) 保留极简只读前置守卫\n  2. 彻底删除写库前检查\n  3. Write-in...\n\n  ↑/↓ Navigate · ← Back · → Next · enter Select · esc Skip\nesc to cancel                    auto · Gemini 4 Neon · high'
+assert_gemini "🔴" $'Question\n────────────\n\n请选择部署环境：\n> 1. Staging\n  2. Production\n  ↑/↓ Navigate · enter Select · esc Skip\nesc to cancel                    auto · Gemini 4 Neon · high'
+assert_gemini "🔴" $'Question\n────────────\n\n请选择需要启用的模块：\n> [ ] auth\n  [x] billing\n  ↑/↓ Navigate · space Toggle · enter Submit · esc Skip\nesc to cancel                    auto · Gemini 4 Neon · high'
+assert_gemini "🔴" $'Question\n────────────\n\nQuestion 1/4: 请输入自定义说明\n> 自定义方案\n  enter Submit · esc Back\nesc to cancel                    auto · Gemini 4 Neon · high'
+assert_gemini "🔴" $'────────────\n> 帮我分析这个需求\n  请确认以下关键点：\nQuestion\n────────────\n\nQuestion 1/4: 如何处理前缀？\n> 1. (Recommended) 去掉前缀\n  2. 保留前缀\n  3. Write-in...\n  ↑/↓ Navigate · → Next · enter Select · esc Skip\nesc to cancel                    auto · Gemini 4 Neon · high'
+assert_gemini "🔴" $'────────────\n> 帮我分析这个需求\n────────────\nQuestion 1/4: 如何处理前缀？\n> 1. (Recommended) 去掉前缀\n  2. 保留前缀\n  ↑/↓ Navigate · → Next · enter Select · esc Skip\n────────────\nesc to cancel                    auto · Gemini 4 Neon · high · 1 subagent(s)'
+assert_gemini "🔴" $'Question\n────────────\nQuestion 1/4: 长选项问答\n> 1. 选项一第一行\n     选项一第二行\n  2. 选项二第一行\n     选项二第二行\n  3. 选项三第一行\n     选项三第二行\n  4. 选项四第一行\n     选项四第二行\n  5. 选项五第一行\n     选项五第二行\n  6. Write-in...\n  ↑/↓ Navigate · → Next · enter Select · esc Skip\nesc to cancel                    auto · Gemini 4 Neon · high'
+# agy 历史正文提及问答提示，或已完成问答恢复执行/空闲，均不得误判为 🔴
+assert_gemini "🟡" $'  历史正文提及 Question 1/4: 与 ↑/↓ Navigate · → Next · enter Select · esc Skip\n────────────\n> 正在输入新消息\n────────────\n                                 auto · Gemini 4 Neon · high'
+assert_gemini "🟢" $'? 1. 如何处理前缀？\n> 保留 snail. 显式库名前缀\n⢿  Working...\n────────────\n>\n────────────\nesc to cancel                    auto · Gemini 4 Neon · high'
 assert_gemini "🔴" $'Status [Auth Needed]\n? for shortcuts                  auto · Gemini 4 Neon · high'
 assert_gemini "🔴" $'────────────\n>\n────────────\n[Auth Needed]\n? for shortcuts                  auto · Gemini 4 Neon · high'
 # Google gemini CLI 运行 / 审批 / 空闲 / 输入中
@@ -162,6 +174,11 @@ is_cc_pane
 HUD_TEST_COMMAND=Python
 HUD_TEST_CAPTURE=$'some reply\n────────────\n>\n────────────\n  ● Agent(research: Reviewer) · Gemini 4 Neon  Reading file · 3m25s'
 assert_eq "pick python agy subagents" "gemini" "$(pick_agent)"
+is_cc_pane
+
+HUD_TEST_COMMAND=Python
+HUD_TEST_CAPTURE=$'Question 1/4: 如何处理前缀？\n> 1. 去掉前缀\n  ↑/↓ Navigate · → Next · enter Select · esc Skip\nesc to cancel'
+assert_eq "pick python agy question" "gemini" "$(pick_agent)"
 is_cc_pane
 
 HUD_TEST_COMMAND=node
